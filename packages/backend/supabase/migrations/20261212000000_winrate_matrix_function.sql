@@ -83,6 +83,7 @@ AS $$
     JOIN games g ON gp.game_id = g.id
     JOIN tournaments t ON g.tournament_id = t.id
     WHERE gp.result <> 'bye'
+      AND g.status = 'Completed'
       AND te.commander_id IS NOT NULL
       AND t.start_date >= (NOW() - make_interval(days => days_back))
     GROUP BY te.commander_id
@@ -156,6 +157,7 @@ BEGIN
         JOIN games g ON gp.game_id = g.id
         JOIN tournaments t ON g.tournament_id = t.id
         WHERE gp.result <> 'bye'
+          AND g.status = 'Completed'
           AND t.start_date >= (NOW() - make_interval(days => days_back))
         GROUP BY rc.rc_commander_id, rc.rc_games_played
     ),
@@ -182,6 +184,7 @@ BEGIN
         JOIN tournament_entries opp_te ON opp_gp.entry_id = opp_te.id
         WHERE gp.result <> 'bye'
           AND opp_gp.result <> 'bye'
+          AND g.status = 'Completed'
           AND t.start_date >= (NOW() - make_interval(days => days_back))
           AND te.commander_id IN (SELECT rc_commander_id FROM ranked_commanders)
           AND opp_te.commander_id IN (SELECT rc_commander_id FROM ranked_commanders)

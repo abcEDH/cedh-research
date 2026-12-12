@@ -75,6 +75,7 @@ BEGIN
         JOIN games g ON gp.game_id = g.id
         JOIN tournaments t ON g.tournament_id = t.id
         WHERE gp.result <> 'bye'
+          AND g.status = 'Completed'
           AND t.start_date >= (NOW() - make_interval(days => days_back))
         GROUP BY rc.rc_commander_id, g.id
     ),

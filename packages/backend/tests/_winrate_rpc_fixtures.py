@@ -383,3 +383,111 @@ def seed_duplicate_commander_pilots_fixture(cur) -> dict:
             commander_z: {"pods_present": 1, "wins": 1, "top_two": 1},
         },
     }
+
+
+def seed_unfinished_game_fixture(cur) -> dict:
+    """Regression fixture for a Codex review finding on PR #395: an ongoing
+    tournament's in-progress pod (`games.status` 'Active'/'Pending') still
+    gets `game_participants` rows written by the v2 ingestion path (a
+    missing `winner_id` is ingested as a draw for every seat -- see
+    `is_draw_winner_id()` / `ingest.py`), so `gp.result <> 'bye'` alone does
+    not exclude it. Both RPCs must additionally filter `g.status =
+    'Completed'` so an unfinished pod cannot affect commander selection
+    (metashare ranking) or reported outcomes.
+
+    Fixture:
+      Commander W beats Commander V in one *Completed* pod.
+      The same two commanders are also seated in one *Active* (unfinished)
+      pod, ingested as a draw for both seats per the v2 ingestion
+      convention -- this pod must be invisible to both RPCs.
+
+    Hand-computed expectations (the Active pod contributes nothing):
+      get_winrate_matrix (W, V): 1 game, 1 win, 0 losses, 0 draws.
+      get_pod_metrics: W pods_present=1 wins=1 top_two=1;
+                       V pods_present=1 wins=0 top_two=0.
+    """
+    cur.execute(
+        "INSERT INTO commanders (name, commander_names) VALUES (%s, %s) RETURNING id",
+        ("Fixture Commander W", ["Fixture Commander W"]),
+    )
+    commander_w = cur.fetchone()[0]
+    cur.execute(
+        "INSERT INTO commanders (name, commander_names) VALUES (%s, %s) RETURNING id",
+        ("Fixture Commander V", ["Fixture Commander V"]),
+    )
+    commander_v = cur.fetchone()[0]
+
+    def mk_player(topdeck_id: str) -> str:
+        cur.execute(
+            "INSERT INTO players (topdeck_id, name) VALUES (%s, %s) RETURNING id",
+            (topdeck_id, topdeck_id),
+        )
+        return cur.fetchone()[0]
+
+    player_w = mk_player("fixture-unfinished-w")
+    player_v = mk_player("fixture-unfinished-v")
+
+    cur.execute(
+        """
+        INSERT INTO tournaments (topdeck_tid, name, start_date, player_count, swiss_rounds)
+        VALUES (%s, %s, NOW() - INTERVAL '10 days', 4, 30)
+        RETURNING id
+        """,
+        ("fixture-unfinished-cup", "Fixture Unfinished-Game Cup"),
+    )
+    tournament_id = cur.fetchone()[0]
+
+    def mk_entry(player_id: str, commander_id: str, standing: int) -> str:
+        cur.execute(
+            """
+            INSERT INTO tournament_entries
+                (tournament_id, player_id, commander_id, final_standing, wins, losses, draws)
+            VALUES (%s, %s, %s, %s, 0, 0, 0)
+            RETURNING id
+            """,
+            (tournament_id, player_id, commander_id, standing),
+        )
+        return cur.fetchone()[0]
+
+    entry_w = mk_entry(player_w, commander_w, 1)
+    entry_v = mk_entry(player_v, commander_v, 2)
+
+    points = {"win": 5, "loss": 0, "draw": 1}
+
+    def mk_game(round_number: int, status: str, seats: list[tuple[str, str]]) -> None:
+        is_draw = all(result == "draw" for _, result in seats)
+        cur.execute(
+            """
+            INSERT INTO games (tournament_id, round_number, table_number, status, is_draw)
+            VALUES (%s, %s, 1, %s, %s)
+            RETURNING id
+            """,
+            (tournament_id, round_number, status, is_draw),
+        )
+        game_id = cur.fetchone()[0]
+        for seat_position, (entry_id, result) in enumerate(seats):
+            cur.execute(
+                """
+                INSERT INTO game_participants (game_id, entry_id, seat_position, result, points_earned)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (game_id, entry_id, seat_position, result, points[result]),
+            )
+
+    # Completed pod: W beats V.
+    mk_game(1, "Completed", [(entry_w, "win"), (entry_v, "loss")])
+    # Active (unfinished) pod, ingested per is_draw_winner_id()'s convention
+    # for a missing winner_id -- must not affect either RPC's output.
+    mk_game(2, "Active", [(entry_w, "draw"), (entry_v, "draw")])
+
+    return {
+        "commander_w": commander_w,
+        "commander_v": commander_v,
+        "expected_cells": {
+            (commander_w, commander_v): {"games": 1, "wins": 1, "losses": 0, "draws": 0, "winrate": 1.0},
+        },
+        "expected_pod_metrics": {
+            commander_w: {"pods_present": 1, "wins": 1, "top_two": 1},
+            commander_v: {"pods_present": 1, "wins": 0, "top_two": 0},
+        },
+    }

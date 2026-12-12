@@ -20,6 +20,7 @@ from _winrate_rpc_fixtures import (
     get_connection,
     seed_duplicate_commander_pilots_fixture,
     seed_three_commander_fixture,
+    seed_unfinished_game_fixture,
 )
 
 MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "supabase" / "migrations"
@@ -77,6 +78,13 @@ class WinrateMatrixMigrationStaticTests(unittest.TestCase):
     def test_excludes_bye_results_from_both_sides_of_a_matchup(self) -> None:
         self.assertIn("gp.result <> 'bye'", self.sql)
         self.assertIn("opp_gp.result <> 'bye'", self.sql)
+
+    def test_excludes_unfinished_games_everywhere_status_is_checked(self) -> None:
+        # An ongoing tournament's in-progress pod still gets game_participants
+        # rows written by ingestion (see is_draw_winner_id() in ingest.py), so
+        # gp.result <> 'bye' alone doesn't exclude it -- g.status = 'Completed'
+        # must gate every aggregation and the shared ranking helper.
+        self.assertEqual(self.sql.count("g.status = 'Completed'"), 3)
 
     def test_overall_rows_have_null_deck_b(self) -> None:
         self.assertIn("NULL::UUID,", self.sql)
@@ -226,6 +234,48 @@ class WinrateMatrixDuplicateCommanderPilotRegressionTests(unittest.TestCase):
             self.assertEqual(row["wins"], expected["wins"])
             self.assertEqual(row["losses"], expected["losses"])
             self.assertAlmostEqual(float(row["point_winrate"]), expected["winrate"], places=4)
+
+
+class WinrateMatrixUnfinishedGameRegressionTests(unittest.TestCase):
+    """Regression coverage for the Codex-reported bug on PR #395: an
+    unfinished (non-'Completed') pod must not affect commander selection or
+    any reported matchup outcome."""
+
+    conn = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.conn = get_connection()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls.conn is not None:
+            cls.conn.close()
+
+    def setUp(self) -> None:
+        self.conn.rollback()
+        self.cur = self.conn.cursor()
+        self.fixture = seed_unfinished_game_fixture(self.cur)
+
+    def tearDown(self) -> None:
+        self.cur.close()
+        self.conn.rollback()
+
+    def test_unfinished_pod_is_excluded_from_the_matchup_cell(self) -> None:
+        self.cur.execute("SELECT * FROM get_winrate_matrix(10, 180)")
+        columns = [d.name for d in self.cur.description]
+        rows = {
+            (row[columns.index("deck_a_commander_id")], row[columns.index("deck_b_commander_id")]): dict(
+                zip(columns, row, strict=True)
+            )
+            for row in self.cur.fetchall()
+        }
+        for (deck_a, deck_b), expected in self.fixture["expected_cells"].items():
+            row = rows[(deck_a, deck_b)]
+            self.assertEqual(row["games_played"], expected["games"])
+            self.assertEqual(row["wins"], expected["wins"])
+            self.assertEqual(row["losses"], expected["losses"])
+            self.assertEqual(row["draws"], expected["draws"])
 
 
 if __name__ == "__main__":
