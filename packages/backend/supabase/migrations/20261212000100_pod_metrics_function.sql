@@ -57,12 +57,18 @@ BEGIN
             tc.games_played AS rc_games_played
         FROM top_commanders_by_metashare(top_n, days_back) tc
     ),
-    pod_stats AS (
+    -- A pod can seat more than one pilot of the same commander (e.g. two
+    -- players both on Kinnan). Grouping by (commander_id, game_id) first
+    -- collapses those seats into one row per pod per commander *before*
+    -- counting presence/wins/top-two, so pods_present measures distinct
+    -- pods rather than seats, and a commander "wins"/"survives" a pod if
+    -- any of its pilots there did (MAX, not SUM, across seats in that pod).
+    pod_rows AS (
         SELECT
-            rc.rc_commander_id AS ps_commander_id,
-            rc.rc_games_played AS ps_pods_present,
-            COALESCE(SUM(CASE WHEN gp.result = 'win' THEN 1 ELSE 0 END), 0) AS ps_wins,
-            COALESCE(SUM(CASE WHEN gp.result IN ('win', 'draw') THEN 1 ELSE 0 END), 0) AS ps_top_two
+            rc.rc_commander_id AS pr_commander_id,
+            g.id AS pr_game_id,
+            MAX(CASE WHEN gp.result = 'win' THEN 1 ELSE 0 END) AS pr_win,
+            MAX(CASE WHEN gp.result IN ('win', 'draw') THEN 1 ELSE 0 END) AS pr_top_two
         FROM ranked_commanders rc
         JOIN tournament_entries te ON te.commander_id = rc.rc_commander_id
         JOIN game_participants gp ON gp.entry_id = te.id
@@ -70,7 +76,16 @@ BEGIN
         JOIN tournaments t ON g.tournament_id = t.id
         WHERE gp.result <> 'bye'
           AND t.start_date >= (NOW() - make_interval(days => days_back))
-        GROUP BY rc.rc_commander_id, rc.rc_games_played
+        GROUP BY rc.rc_commander_id, g.id
+    ),
+    pod_stats AS (
+        SELECT
+            pr_commander_id AS ps_commander_id,
+            COUNT(*) AS ps_pods_present,
+            COALESCE(SUM(pr_win), 0) AS ps_wins,
+            COALESCE(SUM(pr_top_two), 0) AS ps_top_two
+        FROM pod_rows
+        GROUP BY pr_commander_id
     )
     SELECT
         ps.ps_commander_id,

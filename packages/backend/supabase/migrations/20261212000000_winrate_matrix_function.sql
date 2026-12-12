@@ -159,14 +159,21 @@ BEGIN
           AND t.start_date >= (NOW() - make_interval(days => days_back))
         GROUP BY rc.rc_commander_id, rc.rc_games_played
     ),
-    matchup_cells AS (
-        SELECT
-            te.commander_id AS mc_deck_a,
-            opp_te.commander_id AS mc_deck_b,
-            COUNT(*) AS mc_games,
-            COUNT(*) FILTER (WHERE gp.result = 'win') AS mc_wins,
-            COUNT(*) FILTER (WHERE gp.result = 'loss') AS mc_losses,
-            COUNT(*) FILTER (WHERE gp.result = 'draw') AS mc_draws
+    -- DISTINCT on (gp.id, opp_te.commander_id): a pod can seat more than one
+    -- pilot of the same opposing commander (e.g. two players both on
+    -- Kinnan), and the opponent self-join below produces one row per
+    -- opposing *seat*, not per opposing *commander*. Without this dedup, a
+    -- single focal-player outcome would be counted once per same-commander
+    -- opponent seat, inflating mc_games (and narrowing the Wilson CI) with
+    -- non-independent repeats of the same game. Collapsing to one row per
+    -- (focal participant, opponent commander) first makes each focal
+    -- outcome count exactly once per distinct opposing commander present.
+    matchup_pairs AS (
+        SELECT DISTINCT
+            gp.id AS mp_gp_id,
+            te.commander_id AS mp_deck_a,
+            gp.result AS mp_result,
+            opp_te.commander_id AS mp_deck_b
         FROM game_participants gp
         JOIN tournament_entries te ON gp.entry_id = te.id
         JOIN games g ON gp.game_id = g.id
@@ -178,7 +185,17 @@ BEGIN
           AND t.start_date >= (NOW() - make_interval(days => days_back))
           AND te.commander_id IN (SELECT rc_commander_id FROM ranked_commanders)
           AND opp_te.commander_id IN (SELECT rc_commander_id FROM ranked_commanders)
-        GROUP BY te.commander_id, opp_te.commander_id
+    ),
+    matchup_cells AS (
+        SELECT
+            mp_deck_a AS mc_deck_a,
+            mp_deck_b AS mc_deck_b,
+            COUNT(*) AS mc_games,
+            COUNT(*) FILTER (WHERE mp_result = 'win') AS mc_wins,
+            COUNT(*) FILTER (WHERE mp_result = 'loss') AS mc_losses,
+            COUNT(*) FILTER (WHERE mp_result = 'draw') AS mc_draws
+        FROM matchup_pairs
+        GROUP BY mp_deck_a, mp_deck_b
     ),
     matchup_cells_calc AS (
         SELECT

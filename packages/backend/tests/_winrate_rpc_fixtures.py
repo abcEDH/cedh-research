@@ -207,14 +207,27 @@ def seed_three_commander_fixture(cur) -> dict:
         "expected_pod_metrics": {
             # threat_score == overall win rate; top_two == wins + draws
             # (see the data-model caveat documented in
-            # 20261212000100_pod_metrics_function.sql).
+            # 20261212000100_pod_metrics_function.sql). commander_a is the
+            # one exception: its 5 "mirror" games each seat *two* separate
+            # commander_a pilots (entry_a1 and entry_a2), so pods_present
+            # counts those 5 games once each (not once per seat), and
+            # wins/top_two take the MAX across the two pilots' outcomes in
+            # each shared pod rather than summing both seats -- see
+            # seed_duplicate_commander_pilots_fixture for a fixture that
+            # isolates this behavior on its own. Pods: 10 (vs B) + 10 (vs C)
+            # + 5 (mirror) = 25. Of the 5 mirror pods, commander_a wins 3+0+1
+            # = 4 (the 1-draw pod has no winner) and reaches top_two in
+            # 3+1+1 = 5 (both pilots drawing in the 1 draw pod still counts
+            # as a single top_two pod, not two).
             commander_a: {
-                "pods_present": 30,
+                "pods_present": 25,
                 "wins": 13,
-                "top_two": 15,
-                "threat_score": 0.4333,
-                "survivability": 0.5,
-                "is_statistically_significant": True,  # pods_present >= 30
+                "top_two": 14,
+                "threat_score": 0.52,
+                "survivability": 0.56,
+                # pods_present is 20-29: needs > 10% deviation from the 25%
+                # baseline. |0.52 - 0.25| = 0.27 > 0.10 -> significant.
+                "is_statistically_significant": True,
             },
             commander_b: {
                 "pods_present": 15,
@@ -239,4 +252,134 @@ def seed_three_commander_fixture(cur) -> dict:
             (commander_b, commander_b),
             (commander_c, commander_c),
         ],
+    }
+
+
+def seed_duplicate_commander_pilots_fixture(cur) -> dict:
+    """Regression fixture for a double-counting bug a Codex review caught on
+    PR #395: a pod can seat more than one pilot of the same commander (e.g.
+    two players both on Kinnan). Without dedup, that showed up two ways:
+
+      * get_winrate_matrix: the focal player's single outcome got counted
+        once per same-commander opponent *seat* instead of once per
+        opposing commander, inflating games_played with non-independent
+        repeats of the same game and narrowing the Wilson CI.
+      * get_pod_metrics: a commander with two pilots in the same pod counted
+        as two pods_present instead of one.
+
+    Fixture (two pods):
+      Pod 1 (3 seats): Commander X wins; two separate Commander Y pilots
+        both lose.
+      Pod 2 (2 seats): Commander X loses to Commander Z.
+
+    Hand-computed expectations:
+      get_winrate_matrix:
+        (X, Y): 1 game, 1 win -- X's single pod-1 outcome must be counted
+          once despite facing two Y-piloted opponents, not duplicated to 2.
+        (Y, X): 2 games, 0 wins -- *not* deduped in this direction: the two
+          Y-piloted entries are genuinely distinct focal participants, each
+          with its own real outcome against X.
+        (X, Z): 1 game, 0 wins.
+      get_pod_metrics:
+        X: pods_present=2 (pod 1 + pod 2), wins=1, top_two=1.
+        Y: pods_present=1 (both Y seats are in the *same* pod), wins=0,
+           top_two=0 (neither Y seat won or drew).
+        Z: pods_present=1, wins=1, top_two=1.
+    """
+    cur.execute(
+        "INSERT INTO commanders (name, commander_names) VALUES (%s, %s) RETURNING id",
+        ("Fixture Commander X", ["Fixture Commander X"]),
+    )
+    commander_x = cur.fetchone()[0]
+    cur.execute(
+        "INSERT INTO commanders (name, commander_names) VALUES (%s, %s) RETURNING id",
+        ("Fixture Commander Y", ["Fixture Commander Y"]),
+    )
+    commander_y = cur.fetchone()[0]
+    cur.execute(
+        "INSERT INTO commanders (name, commander_names) VALUES (%s, %s) RETURNING id",
+        ("Fixture Commander Z", ["Fixture Commander Z"]),
+    )
+    commander_z = cur.fetchone()[0]
+
+    def mk_player(topdeck_id: str) -> str:
+        cur.execute(
+            "INSERT INTO players (topdeck_id, name) VALUES (%s, %s) RETURNING id",
+            (topdeck_id, topdeck_id),
+        )
+        return cur.fetchone()[0]
+
+    player_x = mk_player("fixture-dup-pod-x")
+    player_y1 = mk_player("fixture-dup-pod-y1")
+    player_y2 = mk_player("fixture-dup-pod-y2")
+    player_z = mk_player("fixture-dup-pod-z")
+
+    cur.execute(
+        """
+        INSERT INTO tournaments (topdeck_tid, name, start_date, player_count, swiss_rounds)
+        VALUES (%s, %s, NOW() - INTERVAL '10 days', 4, 30)
+        RETURNING id
+        """,
+        ("fixture-dup-pod-cup", "Fixture Duplicate-Commander-Pod Cup"),
+    )
+    tournament_id = cur.fetchone()[0]
+
+    def mk_entry(player_id: str, commander_id: str, standing: int) -> str:
+        cur.execute(
+            """
+            INSERT INTO tournament_entries
+                (tournament_id, player_id, commander_id, final_standing, wins, losses, draws)
+            VALUES (%s, %s, %s, %s, 0, 0, 0)
+            RETURNING id
+            """,
+            (tournament_id, player_id, commander_id, standing),
+        )
+        return cur.fetchone()[0]
+
+    entry_x = mk_entry(player_x, commander_x, 1)
+    entry_y1 = mk_entry(player_y1, commander_y, 2)
+    entry_y2 = mk_entry(player_y2, commander_y, 3)
+    entry_z = mk_entry(player_z, commander_z, 4)
+
+    points = {"win": 5, "loss": 0, "draw": 1}
+
+    def mk_game(round_number: int, seats: list[tuple[str, str]]) -> None:
+        cur.execute(
+            """
+            INSERT INTO games (tournament_id, round_number, table_number, status, is_draw)
+            VALUES (%s, %s, 1, 'Completed', FALSE)
+            RETURNING id
+            """,
+            (tournament_id, round_number),
+        )
+        game_id = cur.fetchone()[0]
+        for seat_position, (entry_id, result) in enumerate(seats):
+            cur.execute(
+                """
+                INSERT INTO game_participants (game_id, entry_id, seat_position, result, points_earned)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (game_id, entry_id, seat_position, result, points[result]),
+            )
+
+    # Pod 1: X beats two separate Y pilots at the same table.
+    mk_game(1, [(entry_x, "win"), (entry_y1, "loss"), (entry_y2, "loss")])
+    # Pod 2: an ordinary two-seat pod, X loses to Z.
+    mk_game(2, [(entry_x, "loss"), (entry_z, "win")])
+
+    return {
+        "commander_x": commander_x,
+        "commander_y": commander_y,
+        "commander_z": commander_z,
+        "expected_cells": {
+            (commander_x, commander_y): {"games": 1, "wins": 1, "losses": 0, "draws": 0, "winrate": 1.0},
+            (commander_y, commander_x): {"games": 2, "wins": 0, "losses": 2, "draws": 0, "winrate": 0.0},
+            (commander_x, commander_z): {"games": 1, "wins": 0, "losses": 1, "draws": 0, "winrate": 0.0},
+            (commander_z, commander_x): {"games": 1, "wins": 1, "losses": 0, "draws": 0, "winrate": 1.0},
+        },
+        "expected_pod_metrics": {
+            commander_x: {"pods_present": 2, "wins": 1, "top_two": 1},
+            commander_y: {"pods_present": 1, "wins": 0, "top_two": 0},
+            commander_z: {"pods_present": 1, "wins": 1, "top_two": 1},
+        },
     }

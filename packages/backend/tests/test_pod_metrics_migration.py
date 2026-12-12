@@ -10,7 +10,11 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-from _winrate_rpc_fixtures import get_connection, seed_three_commander_fixture
+from _winrate_rpc_fixtures import (
+    get_connection,
+    seed_duplicate_commander_pilots_fixture,
+    seed_three_commander_fixture,
+)
 
 MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "supabase" / "migrations"
 POD_METRICS_MIGRATION = MIGRATIONS_DIR / "20261212000100_pod_metrics_function.sql"
@@ -135,6 +139,43 @@ class PodMetricsIntegrationTests(unittest.TestCase):
 
         self.assertEqual(pod_metrics_ids, winrate_matrix_ids)
         self.assertEqual(len(pod_metrics_ids), 2)
+
+
+class PodMetricsDuplicateCommanderPilotRegressionTests(unittest.TestCase):
+    """Regression coverage for the Codex-reported bug on PR #395: two pilots
+    of the same commander seated in the same pod must count as one
+    pods_present, not two, and the commander's win/top-two indicators for
+    that pod must be the MAX across its seats there, not a per-seat SUM."""
+
+    conn = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.conn = get_connection()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls.conn is not None:
+            cls.conn.close()
+
+    def setUp(self) -> None:
+        self.conn.rollback()
+        self.cur = self.conn.cursor()
+        self.fixture = seed_duplicate_commander_pilots_fixture(self.cur)
+
+    def tearDown(self) -> None:
+        self.cur.close()
+        self.conn.rollback()
+
+    def test_commander_with_two_pilots_in_one_pod_counts_as_one_pod(self) -> None:
+        self.cur.execute("SELECT * FROM get_pod_metrics(10, 180)")
+        columns = [d.name for d in self.cur.description]
+        rows = {row[columns.index("commander_id")]: dict(zip(columns, row, strict=True)) for row in self.cur.fetchall()}
+        for commander_id, expected in self.fixture["expected_pod_metrics"].items():
+            row = rows[commander_id]
+            self.assertEqual(row["pods_present"], expected["pods_present"])
+            self.assertEqual(row["wins"], expected["wins"])
+            self.assertEqual(row["top_two"], expected["top_two"])
 
 
 if __name__ == "__main__":

@@ -16,7 +16,11 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-from _winrate_rpc_fixtures import get_connection, seed_three_commander_fixture
+from _winrate_rpc_fixtures import (
+    get_connection,
+    seed_duplicate_commander_pilots_fixture,
+    seed_three_commander_fixture,
+)
 
 MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "supabase" / "migrations"
 WINRATE_MATRIX_MIGRATION = MIGRATIONS_DIR / "20261212000000_winrate_matrix_function.sql"
@@ -179,6 +183,49 @@ class WinrateMatrixIntegrationTests(unittest.TestCase):
         overall = rows[(commander_a, None)]
         self.assertEqual(total_games, overall["games_played"])
         self.assertEqual(total_wins, overall["wins"])
+
+
+class WinrateMatrixDuplicateCommanderPilotRegressionTests(unittest.TestCase):
+    """Regression coverage for the Codex-reported bug on PR #395: a pod
+    seating more than one pilot of the same commander must not inflate a
+    matchup cell's games_played by double-counting the focal player's own
+    single outcome once per same-commander opponent seat."""
+
+    conn = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.conn = get_connection()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls.conn is not None:
+            cls.conn.close()
+
+    def setUp(self) -> None:
+        self.conn.rollback()
+        self.cur = self.conn.cursor()
+        self.fixture = seed_duplicate_commander_pilots_fixture(self.cur)
+
+    def tearDown(self) -> None:
+        self.cur.close()
+        self.conn.rollback()
+
+    def test_duplicate_opponent_commander_in_one_pod_is_not_double_counted(self) -> None:
+        self.cur.execute("SELECT * FROM get_winrate_matrix(10, 180)")
+        columns = [d.name for d in self.cur.description]
+        rows = {
+            (row[columns.index("deck_a_commander_id")], row[columns.index("deck_b_commander_id")]): dict(
+                zip(columns, row, strict=True)
+            )
+            for row in self.cur.fetchall()
+        }
+        for (deck_a, deck_b), expected in self.fixture["expected_cells"].items():
+            row = rows[(deck_a, deck_b)]
+            self.assertEqual(row["games_played"], expected["games"])
+            self.assertEqual(row["wins"], expected["wins"])
+            self.assertEqual(row["losses"], expected["losses"])
+            self.assertAlmostEqual(float(row["point_winrate"]), expected["winrate"], places=4)
 
 
 if __name__ == "__main__":
