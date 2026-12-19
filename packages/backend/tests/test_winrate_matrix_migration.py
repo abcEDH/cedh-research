@@ -74,6 +74,38 @@ class WinrateMatrixMigrationIntegrityTests(unittest.TestCase):
         self.assertIn("ROUND(tc.games_played / 2.0)::BIGINT AS wins", sql)
         self.assertIn("tc.commander_id AS deck_a_commander_id,\n            tc.commander_id AS deck_b_commander_id", sql)
 
+        # The integer wins/losses split above rounds for odd sample sizes
+        # (e.g. 3 games -> 2/1), which must NOT leak into the reported
+        # point_winrate/CI: those have to stay exactly 0.5 regardless of
+        # parity. Guard the decoupling, not just the display split.
+        self.assertIn("TRUE AS is_mirror", sql)
+        self.assertIn("WHEN combined.is_mirror THEN 0.5", sql)
+
+    def test_top_commanders_qualifies_games_played_to_avoid_plpgsql_ambiguity(self) -> None:
+        # `games_played` is both a RETURNS TABLE output column on
+        # get_winrate_matrix and a column of the commander_games CTE; under
+        # the default plpgsql.variable_conflict=error, a bare reference here
+        # raises "column reference \"games_played\" is ambiguous" at call
+        # time (the migration still applies fine - only invoking the RPC
+        # fails). Every reference in this CTE must stay qualified.
+        sql = WINRATE_MATRIX_MIGRATION.read_text()
+
+        top_commanders_cte = sql.split("top_commanders AS (", 1)[1].split("pairwise AS (", 1)[0]
+
+        self.assertNotIn("SELECT commander_id, games_played", top_commanders_cte)
+        self.assertIn("SELECT cg.commander_id, cg.games_played", top_commanders_cte)
+        self.assertIn("ORDER BY cg.games_played DESC, cg.commander_id", top_commanders_cte)
+
+    def test_wilson_score_interval_takes_a_proportion_not_a_wins_count(self) -> None:
+        # Signature must accept the proportion directly (not wins/n) so the
+        # mirror CASE above can hand it a synthetic phat=0.5 without first
+        # rounding to an integer wins count.
+        sql = WINRATE_MATRIX_MIGRATION.read_text()
+
+        self.assertIn("p_phat NUMERIC,", sql)
+        self.assertIn("wilson_score_interval(c.phat, c.games_played)", sql)
+        self.assertNotIn("p_wins", sql)
+
     def test_excludes_byes_and_uses_tournament_start_date_window(self) -> None:
         sql = WINRATE_MATRIX_MIGRATION.read_text()
 

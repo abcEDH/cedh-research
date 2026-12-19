@@ -7,31 +7,31 @@
 -- ============================================================================
 -- Wilson score interval helper
 -- ============================================================================
--- Returns the 95% Wilson score confidence interval for `p_wins` successes out
--- of `p_n` trials. Used instead of a normal approximation because it stays
--- well-behaved (bounded to [0, 1]) at small sample sizes, which cEDH matchup
--- cells frequently have.
+-- Returns the 95% Wilson score confidence interval for an observed
+-- proportion `p_phat` (successes / trials) over `p_n` trials. Takes the
+-- proportion directly rather than a wins count so callers can pass a
+-- synthetic proportion (e.g. the mirror-match convention below, which must
+-- stay exactly 0.5 regardless of how an odd sample size rounds as a display
+-- integer).
 CREATE OR REPLACE FUNCTION wilson_score_interval(
-    p_wins NUMERIC,
+    p_phat NUMERIC,
     p_n NUMERIC,
     p_z NUMERIC DEFAULT 1.959963985
 )
 RETURNS TABLE (ci_low NUMERIC, ci_high NUMERIC) AS $$
 DECLARE
-    v_phat NUMERIC;
     v_center NUMERIC;
     v_margin NUMERIC;
     v_denominator NUMERIC;
 BEGIN
-    IF p_n IS NULL OR p_n <= 0 THEN
+    IF p_n IS NULL OR p_n <= 0 OR p_phat IS NULL THEN
         RETURN QUERY SELECT NULL::NUMERIC, NULL::NUMERIC;
         RETURN;
     END IF;
 
-    v_phat := p_wins / p_n;
     v_denominator := 1 + (p_z ^ 2) / p_n;
-    v_center := v_phat + (p_z ^ 2) / (2 * p_n);
-    v_margin := p_z * SQRT((v_phat * (1 - v_phat) / p_n) + (p_z ^ 2) / (4 * p_n ^ 2));
+    v_center := p_phat + (p_z ^ 2) / (2 * p_n);
+    v_margin := p_z * SQRT((p_phat * (1 - p_phat) / p_n) + (p_z ^ 2) / (4 * p_n ^ 2));
 
     RETURN QUERY SELECT
         GREATEST(0::NUMERIC, (v_center - v_margin) / v_denominator),
@@ -95,9 +95,13 @@ BEGIN
         GROUP BY commander_id
     ),
     top_commanders AS (
-        SELECT commander_id, games_played
-        FROM commander_games
-        ORDER BY games_played DESC, commander_id
+        -- Explicitly qualified: `games_played` is also a RETURNS TABLE
+        -- output column on this function, and the default
+        -- plpgsql.variable_conflict=error setting raises "column reference
+        -- \"games_played\" is ambiguous" for an unqualified reference here.
+        SELECT cg.commander_id, cg.games_played
+        FROM commander_games cg
+        ORDER BY cg.games_played DESC, cg.commander_id
         LIMIT p_top_n
     ),
     pairwise AS (
@@ -110,7 +114,8 @@ BEGIN
             COUNT(*) AS games_played,
             COUNT(*) FILTER (WHERE wg.result = 'win') AS wins,
             COUNT(*) FILTER (WHERE wg.result = 'loss') AS losses,
-            COUNT(*) FILTER (WHERE wg.result = 'draw') AS draws
+            COUNT(*) FILTER (WHERE wg.result = 'draw') AS draws,
+            FALSE AS is_mirror
         FROM window_games wg
         JOIN window_games opp_wg
             ON wg.game_id = opp_wg.game_id
@@ -127,7 +132,8 @@ BEGIN
             COUNT(*) AS games_played,
             COUNT(*) FILTER (WHERE wg.result = 'win') AS wins,
             COUNT(*) FILTER (WHERE wg.result = 'loss') AS losses,
-            COUNT(*) FILTER (WHERE wg.result = 'draw') AS draws
+            COUNT(*) FILTER (WHERE wg.result = 'draw') AS draws,
+            FALSE AS is_mirror
         FROM window_games wg
         WHERE wg.commander_id IN (SELECT commander_id FROM top_commanders)
         GROUP BY wg.commander_id
@@ -136,14 +142,18 @@ BEGIN
         -- Mirror match convention (mtgdecks.net): a deck's matchup against
         -- itself is defined as exactly 50%, over its full in-window sample
         -- size, rather than the (usually tiny or nonexistent) count of
-        -- actual mirror games.
+        -- actual mirror games. `wins`/`losses` here are only an integer
+        -- display split (so an odd games_played still sums to the total);
+        -- `is_mirror` is what forces the actual point_winrate/CI to exactly
+        -- 0.5 below, independent of how that split rounds.
         SELECT
             tc.commander_id AS deck_a_commander_id,
             tc.commander_id AS deck_b_commander_id,
             tc.games_played AS games_played,
             ROUND(tc.games_played / 2.0)::BIGINT AS wins,
             tc.games_played - ROUND(tc.games_played / 2.0)::BIGINT AS losses,
-            0::BIGINT AS draws
+            0::BIGINT AS draws,
+            TRUE AS is_mirror
         FROM top_commanders tc
     ),
     combined AS (
@@ -160,11 +170,19 @@ BEGIN
         c.wins,
         c.losses,
         c.draws,
-        ROUND(c.wins::NUMERIC / NULLIF(c.games_played, 0), 4) AS point_winrate,
+        ROUND(c.phat, 4) AS point_winrate,
         ROUND(wci.ci_low, 4) AS ci_low,
         ROUND(wci.ci_high, 4) AS ci_high
-    FROM combined c
-    CROSS JOIN LATERAL wilson_score_interval(c.wins, c.games_played) wci
+    FROM (
+        SELECT
+            combined.*,
+            CASE
+                WHEN combined.is_mirror THEN 0.5
+                ELSE combined.wins::NUMERIC / NULLIF(combined.games_played, 0)
+            END AS phat
+        FROM combined
+    ) c
+    CROSS JOIN LATERAL wilson_score_interval(c.phat, c.games_played) wci
     WHERE c.games_played > 0
     ORDER BY c.deck_a_commander_id, c.deck_b_commander_id NULLS FIRST;
 END;
