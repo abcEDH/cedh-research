@@ -3,7 +3,8 @@
 --
 -- Returns pairwise matchup rows across the top-N commanders by metashare in
 -- a trailing window, plus one OVERALL row per commander (opponent id NULL)
--- aggregating that commander's results against the full field. Each row
+-- aggregating that commander's results against the full field, with each
+-- game counted once regardless of pod size or opponent commander. Each row
 -- carries a Wilson 95% confidence interval on its point winrate so sparse
 -- cells self-flag in the UI instead of needing a separate "low sample" flag.
 
@@ -42,25 +43,41 @@ BEGIN
         ORDER BY COUNT(*) DESC
         LIMIT p_top_n
     ),
-    pairwise AS (
-        -- One row per (my entry, opponent entry) pair within a completed game,
-        -- restricted to rows where my commander is in the top-N (the matrix
-        -- row set); the opponent may be any commander for the OVERALL rollup.
+    my_games AS (
+        -- One row per (my entry, game) the entry actually played, regardless
+        -- of pod size or how many opponents it had. This is the basis for
+        -- OVERALL below: joining straight to opponents would give each game
+        -- as many rows as it has opponents (3 in a 4-player pod), inflating
+        -- the apparent sample size the Wilson interval treats as independent
+        -- trials, and would silently drop mirror pods from the full-field
+        -- rollup (see cell_stats' same-commander exclusion, which only
+        -- applies to the matrix cells, not to this per-game aggregate).
         SELECT
+            te.id AS entry_id,
             te.commander_id AS deck_a_id,
-            opp_te.commander_id AS deck_b_id,
+            gp.game_id,
             gp.result AS my_result
         FROM windowed_entries we
         JOIN tournament_entries te ON te.id = we.id
         JOIN game_participants gp ON gp.entry_id = te.id
         JOIN games g ON g.id = gp.game_id
-        JOIN game_participants opp_gp ON opp_gp.game_id = g.id AND opp_gp.id != gp.id
-        JOIN tournament_entries opp_te ON opp_te.id = opp_gp.entry_id
         WHERE g.status = 'Completed'
           AND gp.result != 'bye'
-          AND opp_gp.result != 'bye'
-          AND te.commander_id != opp_te.commander_id
           AND te.commander_id IN (SELECT commander_id FROM top_commanders)
+    ),
+    pairwise AS (
+        -- One row per (my entry, opponent entry) pair within a completed
+        -- game: the basis for matrix cells, which are necessarily per
+        -- opponent and so do multiply rows by pod opponent count.
+        SELECT
+            mg.deck_a_id,
+            opp_te.commander_id AS deck_b_id,
+            mg.my_result
+        FROM my_games mg
+        JOIN game_participants opp_gp ON opp_gp.game_id = mg.game_id AND opp_gp.entry_id != mg.entry_id
+        JOIN tournament_entries opp_te ON opp_te.id = opp_gp.entry_id
+        WHERE opp_gp.result != 'bye'
+          AND opp_te.commander_id != mg.deck_a_id
     ),
     cell_stats AS (
         -- Row x column cells: both decks in the top-N.
@@ -76,8 +93,8 @@ BEGIN
         GROUP BY deck_a_id, deck_b_id
     ),
     overall_stats AS (
-        -- OVERALL row: each top-N deck against the full field, not just
-        -- other top-N decks.
+        -- OVERALL row: each top-N deck's real per-game record against the
+        -- full field (including mirror pods), counting every game once.
         SELECT
             deck_a_id,
             NULL::UUID AS deck_b_id,
@@ -85,7 +102,7 @@ BEGIN
             COUNT(*) FILTER (WHERE my_result = 'win')::BIGINT AS wins,
             COUNT(*) FILTER (WHERE my_result = 'loss')::BIGINT AS losses,
             COUNT(*) FILTER (WHERE my_result = 'draw')::BIGINT AS draws
-        FROM pairwise
+        FROM my_games
         GROUP BY deck_a_id
     ),
     combined AS (
