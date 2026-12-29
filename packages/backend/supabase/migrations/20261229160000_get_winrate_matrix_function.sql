@@ -32,10 +32,18 @@ DECLARE
 BEGIN
     RETURN QUERY
     WITH windowed_entries AS (
+        -- Upper-bounded at CURRENT_DATE to match the guard
+        -- 20260815000000_exclude_future_dated_tournaments.sql added to
+        -- commander_stats/commander_weekly_trends/commander_monthly_trends:
+        -- a known future-dated practice event (start_date 2030-10-26, 32
+        -- entries) is still in the database by design (schema-only fix, no
+        -- data deleted), and a lower-bound-only window would let it into
+        -- the top-N ranking and win-rate math here too.
         SELECT te.id, te.commander_id
         FROM tournament_entries te
         JOIN tournaments t ON t.id = te.tournament_id
         WHERE t.start_date >= NOW() - (p_days_back || ' days')::INTERVAL
+          AND t.start_date::date <= CURRENT_DATE
     ),
     top_commanders AS (
         SELECT we.commander_id, c.name AS commander_name
