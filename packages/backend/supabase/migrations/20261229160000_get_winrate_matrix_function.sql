@@ -1,0 +1,134 @@
+-- Migration: Winrate Matrix RPC
+-- Required by: /winrates matrix page (#146); this RPC is #147 in that chain.
+--
+-- Returns pairwise matchup rows across the top-N commanders by metashare in
+-- a trailing window, plus one OVERALL row per commander (opponent id NULL)
+-- aggregating that commander's results against the full field. Each row
+-- carries a Wilson 95% confidence interval on its point winrate so sparse
+-- cells self-flag in the UI instead of needing a separate "low sample" flag.
+
+CREATE OR REPLACE FUNCTION get_winrate_matrix(
+    p_top_n INT DEFAULT 30,
+    p_days_back INT DEFAULT 180
+)
+RETURNS TABLE (
+    deck_a_commander_id UUID,
+    deck_a_commander_name TEXT,
+    deck_b_commander_id UUID,
+    deck_b_commander_name TEXT,
+    games_played BIGINT,
+    wins BIGINT,
+    losses BIGINT,
+    draws BIGINT,
+    point_winrate NUMERIC,
+    ci_low NUMERIC,
+    ci_high NUMERIC
+) AS $$
+DECLARE
+    v_z NUMERIC := 1.959963985;  -- z for a 95% two-sided Wilson interval
+BEGIN
+    RETURN QUERY
+    WITH windowed_entries AS (
+        SELECT te.id, te.commander_id
+        FROM tournament_entries te
+        JOIN tournaments t ON t.id = te.tournament_id
+        WHERE t.start_date >= NOW() - (p_days_back || ' days')::INTERVAL
+    ),
+    top_commanders AS (
+        SELECT we.commander_id, c.name AS commander_name
+        FROM windowed_entries we
+        JOIN commanders c ON c.id = we.commander_id
+        GROUP BY we.commander_id, c.name
+        ORDER BY COUNT(*) DESC
+        LIMIT p_top_n
+    ),
+    pairwise AS (
+        -- One row per (my entry, opponent entry) pair within a completed game,
+        -- restricted to rows where my commander is in the top-N (the matrix
+        -- row set); the opponent may be any commander for the OVERALL rollup.
+        SELECT
+            te.commander_id AS deck_a_id,
+            opp_te.commander_id AS deck_b_id,
+            gp.result AS my_result
+        FROM windowed_entries we
+        JOIN tournament_entries te ON te.id = we.id
+        JOIN game_participants gp ON gp.entry_id = te.id
+        JOIN games g ON g.id = gp.game_id
+        JOIN game_participants opp_gp ON opp_gp.game_id = g.id AND opp_gp.id != gp.id
+        JOIN tournament_entries opp_te ON opp_te.id = opp_gp.entry_id
+        WHERE g.status = 'Completed'
+          AND gp.result != 'bye'
+          AND opp_gp.result != 'bye'
+          AND te.commander_id != opp_te.commander_id
+          AND te.commander_id IN (SELECT commander_id FROM top_commanders)
+    ),
+    cell_stats AS (
+        -- Row x column cells: both decks in the top-N.
+        SELECT
+            deck_a_id,
+            deck_b_id,
+            COUNT(*)::BIGINT AS games_played,
+            COUNT(*) FILTER (WHERE my_result = 'win')::BIGINT AS wins,
+            COUNT(*) FILTER (WHERE my_result = 'loss')::BIGINT AS losses,
+            COUNT(*) FILTER (WHERE my_result = 'draw')::BIGINT AS draws
+        FROM pairwise
+        WHERE deck_b_id IN (SELECT commander_id FROM top_commanders)
+        GROUP BY deck_a_id, deck_b_id
+    ),
+    overall_stats AS (
+        -- OVERALL row: each top-N deck against the full field, not just
+        -- other top-N decks.
+        SELECT
+            deck_a_id,
+            NULL::UUID AS deck_b_id,
+            COUNT(*)::BIGINT AS games_played,
+            COUNT(*) FILTER (WHERE my_result = 'win')::BIGINT AS wins,
+            COUNT(*) FILTER (WHERE my_result = 'loss')::BIGINT AS losses,
+            COUNT(*) FILTER (WHERE my_result = 'draw')::BIGINT AS draws
+        FROM pairwise
+        GROUP BY deck_a_id
+    ),
+    combined AS (
+        SELECT * FROM cell_stats
+        UNION ALL
+        SELECT * FROM overall_stats
+    ),
+    scored AS (
+        SELECT
+            combined.*,
+            combined.games_played::NUMERIC AS n,
+            combined.wins::NUMERIC / combined.games_played AS phat,
+            v_z * v_z AS z2
+        FROM combined
+    )
+    SELECT
+        scored.deck_a_id AS deck_a_commander_id,
+        a.commander_name AS deck_a_commander_name,
+        scored.deck_b_id AS deck_b_commander_id,
+        b.commander_name AS deck_b_commander_name,
+        scored.games_played,
+        scored.wins,
+        scored.losses,
+        scored.draws,
+        ROUND(scored.phat, 4) AS point_winrate,
+        -- Wilson score interval; every term here is NUMERIC (never `^` on an
+        -- int/bigint operand, which Postgres resolves to double precision
+        -- and breaks the numeric ROUND(..., 4) below).
+        ROUND(GREATEST(0, (
+            scored.phat + scored.z2 / (2 * scored.n)
+            - v_z * SQRT(scored.phat * (1 - scored.phat) / scored.n + scored.z2 / (4 * scored.n * scored.n))
+        ) / (1 + scored.z2 / scored.n)), 4) AS ci_low,
+        ROUND(LEAST(1, (
+            scored.phat + scored.z2 / (2 * scored.n)
+            + v_z * SQRT(scored.phat * (1 - scored.phat) / scored.n + scored.z2 / (4 * scored.n * scored.n))
+        ) / (1 + scored.z2 / scored.n)), 4) AS ci_high
+    FROM scored
+    JOIN top_commanders a ON a.commander_id = scored.deck_a_id
+    LEFT JOIN top_commanders b ON b.commander_id = scored.deck_b_id
+    ORDER BY scored.deck_a_id, scored.deck_b_id NULLS FIRST;
+END;
+$$ LANGUAGE plpgsql STABLE;
+
+GRANT EXECUTE ON FUNCTION get_winrate_matrix(INT, INT) TO anon;
+GRANT EXECUTE ON FUNCTION get_winrate_matrix(INT, INT) TO authenticated;
+GRANT EXECUTE ON FUNCTION get_winrate_matrix(INT, INT) TO service_role;
