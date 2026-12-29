@@ -3,8 +3,10 @@
 --
 -- Returns pairwise matchup rows across the top-N commanders by metashare in
 -- a trailing window, plus one OVERALL row per commander (opponent id NULL)
--- aggregating that commander's results against the full field, with each
--- game counted once regardless of pod size or opponent commander. Each row
+-- aggregating that commander's results against the full field. Every row's
+-- games_played counts distinct games, not opponent encounters, so a pod
+-- with multiple players on the same commander (mirror or otherwise) never
+-- turns one real game into several independent-looking trials. Each row
 -- carries a Wilson 95% confidence interval on its point winrate so sparse
 -- cells self-flag in the UI instead of needing a separate "low sample" flag.
 
@@ -66,11 +68,16 @@ BEGIN
           AND te.commander_id IN (SELECT commander_id FROM top_commanders)
     ),
     pairwise AS (
-        -- One row per (my entry, opponent entry) pair within a completed
-        -- game: the basis for matrix cells, which are necessarily per
-        -- opponent and so do multiply rows by pod opponent count.
-        SELECT
+        -- One row per (my entry, game, opponent commander) within a
+        -- completed game, deduplicated with DISTINCT: a pod can seat two
+        -- players on the same opponent commander, and without the dedupe
+        -- that single game would contribute two independent-looking trials
+        -- to the A-vs-B cell (same bug as my_games fixes for OVERALL, just
+        -- scoped to one opponent commander instead of all of them).
+        SELECT DISTINCT
             mg.deck_a_id,
+            mg.game_id,
+            mg.entry_id,
             opp_te.commander_id AS deck_b_id,
             mg.my_result
         FROM my_games mg
